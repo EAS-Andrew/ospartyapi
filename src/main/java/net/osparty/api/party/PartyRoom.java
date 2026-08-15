@@ -29,6 +29,17 @@ final class PartyRoom {
 	final String activityId;
 	/** The node this room lives on — a room only ever exists on its owner. Reported on every welcome. */
 	final String nodeId;
+	/**
+	 * Whether this room was opened by {@code attend} rather than by {@code host}: an <em>ambient</em> room,
+	 * standing in for a group that formed in the game itself rather than on the board.
+	 *
+	 * <p>It has no host, and that is not a state it is waiting to leave — {@link #hostMemberId} stays 0, which
+	 * no member id ever is, so every host-only action in this class refuses on the guard it already has. Nobody
+	 * admits, kicks, locks, re-capacities or transfers anything here; seating is decided by
+	 * {@link #promoteSighted()} alone, and the room ends when the last attendee leaves rather than when a
+	 * particular one does.
+	 */
+	final boolean ambient;
 
 	private final ObjectMapper mapper;
 	/** Turns a member's account hash into the public id the roster carries in its place. */
@@ -63,6 +74,15 @@ final class PartyRoom {
 	private final java.util.Set<Long> removedAccounts = new java.util.HashSet<>();
 	private static final int MAX_REMEMBERED_REMOVALS = 64;
 
+	/**
+	 * In an ambient room, who each attendee reports standing next to, normalised. Guarded by {@code lock},
+	 * dropped with the member it belongs to, and never persisted or relayed: it is read only by
+	 * {@link #promoteSighted()} and exists only for as long as the room does.
+	 */
+	private final Map<Long, java.util.Set<String>> sighted = new java.util.HashMap<>();
+	/** How many names one attendee may claim to see. A group is small; a client naming the world is not one. */
+	private static final int MAX_SIGHTED = 32;
+
 	/** The two ends of a {@code memberUpdates} frame, between which pre-encoded updates are pasted. */
 	private static final byte[] UPDATES_PREFIX =
 		("{\"t\":\"" + Outbound.MEMBER_UPDATES + "\",\"u\":[")
@@ -89,11 +109,18 @@ final class PartyRoom {
 
 	PartyRoom(String id, String activityId, String nodeId, ObjectMapper mapper,
 		net.osparty.api.service.PlayerIdService playerIds) {
+		this(id, activityId, nodeId, mapper, playerIds, false, 0);
+	}
+
+	PartyRoom(String id, String activityId, String nodeId, ObjectMapper mapper,
+		net.osparty.api.service.PlayerIdService playerIds, boolean ambient, int capacity) {
 		this.id = id;
 		this.activityId = activityId;
 		this.nodeId = nodeId;
 		this.mapper = mapper;
 		this.playerIds = playerIds;
+		this.ambient = ambient;
+		this.capacity = capacity;
 	}
 
 	/**
@@ -184,6 +211,156 @@ final class PartyRoom {
 		}
 	}
 
+	/**
+	 * Seat someone into an ambient room. Everyone lands PENDING and is seated for real only by
+	 * {@link #promoteSighted()}: there is no host here to admit anyone, and no frame a client can send that
+	 * admits itself. A returning member keeps whatever it had already been promoted to, on the same rule as
+	 * {@link #seatApplicant} — its connection dropped, not its place in the group.
+	 *
+	 * @param seen who this client says is standing with it right now; see {@link #promoteSighted()}
+	 * @return the member id they were seated under, or 0 when the room is already full
+	 */
+	long seatAttendee(long memberId, SocketSession session, String name, long accountHash, String role,
+		boolean learner, boolean teacher, List<String> seen) {
+		synchronized (lock) {
+			RoomMember member = heldSeatOf(accountHash, session);
+			boolean returning = member != null;
+			if (!returning) {
+				if (capacity > 0 && members.size() >= capacity) {
+					return 0;
+				}
+				member = new RoomMember(memberId, name, accountHash, RoomMember.Status.PENDING);
+			}
+			if (name != null && !name.isBlank()) {
+				member.name = name;
+			}
+			if (role != null) {
+				member.role = role;
+			}
+			member.learner = learner;
+			member.teacher = teacher;
+			seat(member, session);
+			recordSighting(member.memberId, seen);
+			log.info("Party attend: room={} member={} name={} status={} returning={} members={}",
+				id, member.memberId, member.name, member.status, returning, members.size());
+			send(session, Outbound.welcome(member.memberId, member.status.name(), nodeId));
+			sendSnapshotTo(session, member);
+			broadcastRoster();
+			oweResync(member.memberId);
+			// Last, so a newcomer who is already vouched for by someone seated is told so on arrival rather
+			// than on whatever happens to broadcast next.
+			promoteSighted();
+			return member.memberId;
+		}
+	}
+
+	/**
+	 * An attendee's report of who it can see has changed. Recorded, and the room re-checked for pairs that can
+	 * now be seated.
+	 */
+	void sight(long memberId, List<String> seen) {
+		synchronized (lock) {
+			if (!members.containsKey(memberId)) {
+				return;
+			}
+			recordSighting(memberId, seen);
+			promoteSighted();
+		}
+	}
+
+	/** Store one attendee's sighted set, normalised and bounded. Caller holds the lock. */
+	private void recordSighting(long memberId, List<String> seen) {
+		if (seen == null) {
+			return;
+		}
+		java.util.Set<String> names = new java.util.HashSet<>();
+		for (String name : seen) {
+			String key = normalise(name);
+			if (key != null && names.size() < MAX_SIGHTED) {
+				names.add(key);
+			}
+		}
+		sighted.put(memberId, names);
+	}
+
+	/**
+	 * Seat every attendee that another attendee can vouch for, and that vouches for them back.
+	 *
+	 * <p>This is the whole admission rule for an ambient room, and it is deliberately the only one. Knowing
+	 * the room key proves nothing about being in the group: the key is derived from an in-game channel, and
+	 * anyone who can join that channel can derive it. What cannot be faked from outside is <em>being there</em>
+	 * — a client that is not standing with the group is named by nobody, because every other client only ever
+	 * reports players its own game scene can actually see. So a lurker may claim to see the whole party and
+	 * still be seated by none of it, and until it is, it is PENDING: it receives no relayed state at all (see
+	 * {@link #flush}) and a roster containing only itself.
+	 *
+	 * <p>Mutual rather than one-way for the same reason. One client's word would let a single well-placed
+	 * account wave anybody in, and taking the newcomer's word alone would be no check whatsoever.
+	 *
+	 * <p>Both halves of a confirmed pair are promoted together, including the first two into an empty room —
+	 * there is no founder here who is trusted for having arrived first. Caller holds the lock.
+	 */
+	private void promoteSighted() {
+		List<RoomMember> waiting = new ArrayList<>();
+		for (RoomMember member : members.values()) {
+			if (member.status == RoomMember.Status.PENDING) {
+				waiting.add(member);
+			}
+		}
+		if (waiting.isEmpty()) {
+			return;
+		}
+		boolean promoted = false;
+		for (RoomMember pending : waiting) {
+			if (pending.status != RoomMember.Status.PENDING) {
+				continue; // already promoted as the other half of a pair earlier in this pass
+			}
+			for (RoomMember other : members.values()) {
+				if (other.memberId == pending.memberId || !mutuallySighted(pending, other)) {
+					continue;
+				}
+				pending.status = RoomMember.Status.MEMBER;
+				if (other.status == RoomMember.Status.PENDING) {
+					other.status = RoomMember.Status.MEMBER;
+					oweResync(other.memberId);
+				}
+				log.info("Party attend seated: room={} member={} vouched by={}",
+					id, pending.memberId, other.memberId);
+				// A member that spent time PENDING received none of the relay it was pending through, so it
+				// needs the room's picture rebuilt from scratch rather than the next delta on top of nothing.
+				oweResync(pending.memberId);
+				promoted = true;
+				break;
+			}
+		}
+		if (promoted) {
+			broadcastRoster();
+		}
+	}
+
+	/** Whether each of these two attendees reports standing next to the other. Caller holds the lock. */
+	private boolean mutuallySighted(RoomMember one, RoomMember other) {
+		String oneName = normalise(one.name);
+		String otherName = normalise(other.name);
+		if (oneName == null || otherName == null) {
+			return false; // a member that has not said what it is called cannot be vouched for by name
+		}
+		return sighted.getOrDefault(one.memberId, java.util.Set.of()).contains(otherName)
+			&& sighted.getOrDefault(other.memberId, java.util.Set.of()).contains(oneName);
+	}
+
+	/**
+	 * A player name as it can be compared across clients: the game's non-breaking spaces folded to ordinary
+	 * ones, trimmed, lowercased. Null for anything that is not a name.
+	 */
+	private static String normalise(String name) {
+		if (name == null) {
+			return null;
+		}
+		String cleaned = name.replace('\u00a0', ' ').trim().toLowerCase(java.util.Locale.ROOT);
+		return cleaned.isEmpty() ? null : cleaned;
+	}
+
 	/** Put a member — new or returning — in its seat, with the connection that now speaks for it. */
 	private void seat(RoomMember member, SocketSession session) {
 		members.put(member.memberId, member);
@@ -249,6 +426,12 @@ final class PartyRoom {
 				changed = true;
 			}
 			if (changed) {
+				// A name arriving late is the one thing that can make an ambient room's waiting attendees
+				// resolvable when nothing about who can see whom has moved: they are matched by name, and one
+				// that had none could not be vouched for by anybody.
+				if (ambient) {
+					promoteSighted();
+				}
 				broadcastRoster();
 			}
 		}
@@ -279,6 +462,9 @@ final class PartyRoom {
 			// The host has changed its mind about anyone it removed before, so stop holding it against them.
 			removedAccounts.remove(target.accountHash);
 			target.status = RoomMember.Status.MEMBER;
+			// Nothing was relayed to them while they were pending, so the party has to be described again
+			// rather than continued: the next update carries only what changed, on top of nothing.
+			oweResync(target.memberId);
 			broadcastRoster();
 			return true;
 		}
@@ -300,6 +486,7 @@ final class PartyRoom {
 			members.remove(targetMemberId);
 			SocketSession session = sessions.remove(targetMemberId);
 			lastSeen.remove(targetMemberId);
+			sighted.remove(targetMemberId);
 			if (session != null) {
 				send(session, Outbound.kicked());
 			}
@@ -386,6 +573,18 @@ final class PartyRoom {
 		}
 		synchronized (lock) {
 			for (Map.Entry<Long, SocketSession> entry : recipients()) {
+				RoomMember member = members.get(entry.getKey());
+				if (ambient && member != null && member.status == RoomMember.Status.PENDING) {
+					// Unseated in an ambient room means nobody has confirmed this client is standing with the
+					// group, and until somebody does it is sent nothing: that is the whole of what being
+					// unseated costs, and so the whole of what deriving a room key on its own buys.
+					//
+					// Deliberately not applied to a hosted party's applicants, who do receive the room's relay
+					// today. The same argument says they should not — the client already hides it from them,
+					// so the wire is ahead of the display — but that is a change to how an existing party
+					// behaves (and needs a resync on admission to go with it), not part of this.
+					continue;
+				}
 				byte[] frame = updatesFrame(window, encoded, entry.getKey());
 				if (frame != null) {
 					sendRaw(entry.getValue(), frame);
@@ -628,10 +827,12 @@ final class PartyRoom {
 			if (members.remove(memberId) == null) {
 				sessions.remove(memberId);
 				lastSeen.remove(memberId);
+				sighted.remove(memberId);
 				return false;
 			}
 			sessions.remove(memberId);
 			lastSeen.remove(memberId);
+			sighted.remove(memberId);
 			if (memberId == hostMemberId) {
 				broadcast(Outbound.roster(hostName, capacity, locked, true, discordUrl, roster()), null);
 				return true;

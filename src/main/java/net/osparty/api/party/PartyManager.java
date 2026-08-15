@@ -145,6 +145,21 @@ public class PartyManager {
 	 * null if the room is owned by another node — the caller must redirect the host there.
 	 */
 	PartyRoom hostRoom(String id, String activityId) {
+		return claimRoom(id, activityId, false, 0);
+	}
+
+	/**
+	 * As {@link #hostRoom}, for an ambient room — one standing in for a group that formed in the game rather
+	 * than on the board, opened by whichever of its members happens to arrive first.
+	 *
+	 * <p>{@code capacity} is only honoured when this call is the one that creates the room; an attendee
+	 * arriving at a room that already exists does not get to resize it.
+	 */
+	PartyRoom attendRoom(String id, String activityId, int capacity) {
+		return claimRoom(id, activityId, true, capacity);
+	}
+
+	private PartyRoom claimRoom(String id, String activityId, boolean ambient, int capacity) {
 		PartyRoom existing = rooms.get(id);
 		if (existing != null) {
 			return existing;
@@ -158,7 +173,8 @@ public class PartyManager {
 			// a node still serving it stops now instead of on its next failed renewal.
 			bus.publishOwnerChanged(id, node.nodeId());
 		}
-		return rooms.computeIfAbsent(id, k -> new PartyRoom(id, activityId, node.nodeId(), mapper, playerIds));
+		return rooms.computeIfAbsent(id,
+			k -> new PartyRoom(id, activityId, node.nodeId(), mapper, playerIds, ambient, capacity));
 	}
 
 	/**

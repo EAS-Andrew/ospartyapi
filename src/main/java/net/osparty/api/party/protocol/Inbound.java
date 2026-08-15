@@ -35,6 +35,12 @@ public record Inbound(
 	Boolean learner,
 	Boolean teacher,
 	Boolean invited,
+	/**
+	 * On {@code attend}: the players this client can currently see standing with it, out of the in-game
+	 * group the ambient room is keyed on. Names only, held for the life of the room and never stored —
+	 * they are what {@link net.osparty.api.party.PartyRoom} pairs up to decide who was really there.
+	 */
+	java.util.List<String> seen,
 	@JsonProperty("s") @JsonDeserialize(using = RawJsonDeserializer.class) TokenBuffer state,
 	@JsonProperty("g") Boolean urgent,
 	Integer x,

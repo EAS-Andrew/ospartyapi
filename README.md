@@ -185,6 +185,39 @@ must never blank the board. `app.bans.filter-get-by-host` /
 `filter-get-by-code` are kill switches for the two lookup paths, both reachable
 by the banned host's own client.
 
+## Ambient rooms (the live party without a host)
+
+A room opened with `attend` instead of `host` stands in for a group that formed in the game rather
+than on the board: a friends chat, at an activity, with no advertisement anywhere. The plugin derives
+its key from the channel and the activity, so every client in one group reaches the same room with
+nothing passed between them (`AmbientGroups.roomKey` plugin-side). Node affinity is unchanged — the
+first attendee claims the room, everyone else is redirected to its owner by the same lookup a joiner
+uses.
+
+Such a room has **no host**: `hostMemberId` stays 0, which no member id ever is, so `admit`, `KICK`,
+`setCapacity`, `setLocked`, `setMeta` and `transferHost` all refuse on the guard `PartyRoom` already
+had. It ends when its last attendee leaves rather than when a particular one does.
+
+Because the key is derived rather than issued, it authorises nothing — anyone who can join the
+friends chat can compute it. Seating is instead decided by **mutual sighting**:
+
+- every attendee lands `PENDING`, and a `PENDING` attendee in an ambient room is relayed **no live
+  state at all** (`PartyRoom.flush` skips it) and a roster containing only itself;
+- `attend` carries `seen`, the players this client's own game scene can see out of its friends chat;
+- two attendees are promoted to `MEMBER` **together** the moment each one's `seen` names the other,
+  the first two into an empty room included — there is no founder trusted for arriving first;
+- re-sending `attend` for the room a connection is already in is a sighting report, not a second
+  arrival, and re-runs the check for everyone still waiting.
+
+A client can lie about what it can see; it cannot make another client lie about it, and it is the
+other client's report that seats it. So an attendee that derived the key but is not standing with the
+group is named by nobody and stays blind. Sightings are held in RAM for the life of the room,
+dropped with the member they belong to, and never written anywhere.
+
+Capacity comes from the first attendee's activity, clamped to 2..32 (`PartyFrameHandler`); a further
+attendee gets `error: room full`. `attend` against a key an advertised party already holds gets
+`error: not ambient`.
+
 ## Why it scales
 
 A single `BoardReconciler` diffs the ad set every `app.ws.reconcile-interval-ms`

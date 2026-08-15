@@ -29,6 +29,14 @@ public class PartyFrameHandler {
 	 */
 	private static final long HANDOVER_RETRY_MS = 1_000;
 
+	/**
+	 * Bounds on the size of an ambient room. The floor is what makes one worth opening at all — a group of one
+	 * has nobody to be seated by — and the ceiling is well above any activity's real party and well below a
+	 * number worth pointing at a server.
+	 */
+	private static final int MIN_AMBIENT_CAPACITY = 2;
+	private static final int MAX_AMBIENT_CAPACITY = 32;
+
 	private final PartyManager manager;
 	private final ObjectMapper mapper;
 	/** Whether a joiner claiming a seat actually has one coming. See {@link #handleJoin}. */
@@ -110,6 +118,9 @@ public class PartyFrameHandler {
 				break;
 			case "join":
 				handleJoin(ctx, in);
+				break;
+			case "attend":
+				handleAttend(ctx, in);
 				break;
 			// A live update carrying whichever parts changed.
 			case "update":
@@ -334,6 +345,89 @@ public class PartyFrameHandler {
 			in.role(), Boolean.TRUE.equals(in.learner()), Boolean.TRUE.equals(in.teacher()),
 			granted);
 		log.info("Party join: session={} room={} member={}", ctx.session.id(), in.room(), ctx.memberId);
+	}
+
+	/**
+	 * Attend an ambient room: the live party for a group that formed in the game rather than on the board, so
+	 * there is no host to open it and no ad naming the node it lives on. Whoever arrives first creates it;
+	 * everyone else is redirected to that node by the same lookup a joiner uses.
+	 *
+	 * <p>Nobody is admitted here. Every attendee lands PENDING — seeing nothing, relayed nothing — and is
+	 * seated only when another attendee reports standing next to it and it reports the same back
+	 * ({@code PartyRoom#promoteSighted}). Deriving the room key is therefore not enough to see into a group,
+	 * which matters because the key is derived rather than issued: anyone who can join the in-game channel it
+	 * names can compute it.
+	 *
+	 * <p>Re-sending {@code attend} for the room this connection is already in is not a second arrival — it is
+	 * how a client updates who it can see, which is the only thing that ever changes about it.
+	 */
+	private void handleAttend(Ctx ctx, Inbound in) {
+		if (in.room() == null || in.room().isBlank()) {
+			send(ctx, Outbound.error("missing room"));
+			return;
+		}
+		if (in.room().equals(ctx.roomId)) {
+			PartyRoom seated = manager.room(ctx.roomId);
+			if (seated != null) {
+				seated.sight(ctx.memberId, in.seen());
+				return;
+			}
+			// The room went away under us (its node lost it, or a sweep discarded it). Fall through and
+			// rebuild it: unlike a hosted party there is nobody in particular to wait for.
+		}
+		leaveCurrentRoom(ctx, in.room());
+		java.util.Optional<String> lighter = ctx.session.nodeHinted()
+			? java.util.Optional.empty()
+			: manager.placementFor(in.room());
+		if (lighter.isPresent()) {
+			manager.recordRebalance();
+			log.info("Party attend rebalance: session={} room={} -> {}",
+				ctx.session.id(), in.room(), lighter.get());
+			send(ctx, Outbound.redirect(lighter.get()));
+			return;
+		}
+		PartyRoom room = manager.attendRoom(in.room(), in.activityId(), ambientCapacity(in.capacity()));
+		if (room == null) {
+			manager.owner(in.room()).ifPresentOrElse(
+				owner -> {
+					manager.recordRedirect();
+					log.info("Party attend redirect: session={} room={} -> {}",
+						ctx.session.id(), in.room(), owner.nodeId());
+					send(ctx, Outbound.redirect(owner.nodeId()));
+				},
+				() -> send(ctx, Outbound.error("attend claim failed")));
+			return;
+		}
+		if (!room.ambient) {
+			// An advertised party already holds this key. Attending is not a way into one of those, and a
+			// collision between a derived key and a passphrase is the only way to get here.
+			log.info("Party attend refused: session={} room={} — hosted, not ambient",
+				ctx.session.id(), in.room());
+			send(ctx, Outbound.error("not ambient"));
+			return;
+		}
+		ensureMemberId(ctx);
+		long seat = room.seatAttendee(ctx.memberId, ctx.session, in.name() != null ? in.name() : ctx.name,
+			identityOf(ctx, in), in.role(), Boolean.TRUE.equals(in.learner()),
+			Boolean.TRUE.equals(in.teacher()), in.seen());
+		if (seat == 0) {
+			log.info("Party attend refused: session={} room={} — full", ctx.session.id(), in.room());
+			send(ctx, Outbound.error("room full"));
+			return;
+		}
+		ctx.roomId = in.room();
+		ctx.memberId = seat;
+		log.info("Party attend: session={} room={} member={}", ctx.session.id(), in.room(), ctx.memberId);
+	}
+
+	/**
+	 * The capacity an ambient room is created with: what the first attendee's client says the activity holds,
+	 * clamped. The client's number comes from the activity it detected, so it is already the right shape — the
+	 * clamp is only so that a client naming a wilder one cannot open an unbounded room.
+	 */
+	private static int ambientCapacity(Integer requested) {
+		int capacity = requested == null ? MAX_AMBIENT_CAPACITY : requested;
+		return Math.max(MIN_AMBIENT_CAPACITY, Math.min(MAX_AMBIENT_CAPACITY, capacity));
 	}
 
 	/**
